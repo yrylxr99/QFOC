@@ -8,14 +8,14 @@
 > 一个轻量级、模块化、易移植的磁场定向控制（FOC）库，
 > 提供独立的核心算法、统一的硬件移植接口以及完整的 STM32 案例工程。
 
-## ? 目录
+## 1 目录
 
 - [项目简介](#-项目简介)
 - [核心特性](#-核心特性)
 - [系统架构](#-系统架构)
 - [目录结构](#-目录结构)
 
-## ? 项目简介
+## 2 项目简介
 
 QFOC 是一个采用 C 语言开发的无刷电机 FOC 控制库，
 支持开环 SVPWM、闭环电流控制和闭环速度控制。
@@ -24,7 +24,7 @@ QFOC 是一个采用 C 语言开发的无刷电机 FOC 控制库，
 通过统一的 MotorPort 接口实现硬件适配，
 便于开发者进行 FOC 学习、二次开发及跨 MCU 平台移植。
 
-## ? 核心特性
+## 3 核心特性
 
 - **轻量化设计**：核心算法采用 C 语言实现，无需依赖第三方电机控制库。
 - **开环控制**：支持开环 SVPWM、电角频率调节及启动预定位。
@@ -34,12 +34,12 @@ QFOC 是一个采用 C 语言开发的无刷电机 FOC 控制库，
 - **实时调试**：支持双缓冲、数据降采样及 UART DMA 传输，兼容 VOFA+ JustFloat 协议。
 - **完整案例**：提供基于 STM32F405 和 HAL 库的 Keil 案例工程。
 
-## ?? 系统架构
+## 4 系统架构
 
 QFOC 采用分层架构设计，主要由应用层、电机控制层、
 核心算法层和硬件移植层组成，并提供独立的调试模块。
 
-### 1. 软件架构
+### 4.1 软件架构
 
 ```mermaid
 flowchart TB
@@ -114,7 +114,7 @@ flowchart TB
     class QDEBUG,UART debug
 ```
 
-### 2. 模块说明
+### 4.2 模块说明
 
 | 模块 | 所属层级 | 主要功能 |
 | :--- | :--- | :--- |
@@ -128,88 +128,7 @@ flowchart TB
 | `current_sense` | 底层驱动 | ADC DMA 采样、零偏校准及相电流计算 |
 | `qdebug` | 调试模块 | 数据采集、降采样、双缓冲及 UART DMA 传输 |
 
-### 3. 控制流程
-
-QFOC 采用速度外环与电流内环组成的串级闭环控制结构。
-
-当前案例工程采用以下控制周期配置：
-
-| 控制任务 | 更新频率 | 更新周期 |
-| :--- | :---: | :---: |
-| PWM / 电流环 | 20 kHz | 50 μs |
-| 速度环 | 1 kHz | 1 ms |
-
-```mermaid
-flowchart TD
-
-    TARGET["目标机械速度 ω_ref"] --> SPEED["速度 PI 控制器<br/>1 kHz"]
-
-    SPEED --> IQREF["Iq_ref<br/>Id_ref = 0"]
-
-    IQREF --> CURRENT["D/Q 轴电流 PI 控制器<br/>20 kHz"]
-
-    CURRENT --> VDQ["Vd / Vq"]
-    VDQ --> LIMIT["电压矢量限幅"]
-    LIMIT --> INVPARK["反 Park 变换"]
-    INVPARK --> SVPWM["SVPWM"]
-    SVPWM --> PWM["三相 PWM"]
-    PWM --> MOTOR["无刷电机"]
-
-    MOTOR --> ADC["相电流采样"]
-    ADC --> CLARKE["Clarke 变换"]
-    CLARKE --> PARK["Park 变换"]
-    PARK -->|"Id / Iq 反馈"| CURRENT
-
-    MOTOR --> ENCODER["磁编码器"]
-    ENCODER --> ANGLE["机械角度处理"]
-
-    ANGLE --> ESTIMATE["速度估算"]
-    ESTIMATE -->|"实际机械速度"| SPEED
-
-    ANGLE --> ELECTRIC["电角度计算"]
-    ELECTRIC --> PARK
-    ELECTRIC --> INVPARK
-```
-
-### 4. 硬件移植设计
-
-QFOC 通过 `motor_port.h` 定义统一的硬件接口，
-由 `motor_port.c` 完成具体硬件平台的适配。
-
-核心控制模块通过 MotorPort 获取电机反馈及输出控制信号，
-无需直接操作具体的 PWM、ADC 或编码器外设。
-
-```mermaid
-flowchart TD
-
-    CORE["QFOC 核心控制模块"]
-
-    CORE --> PORT["motor_port.h<br/>统一硬件接口"]
-
-    PORT --> STM32["STM32"]
-    PORT -.-> ESP32["ESP32"]
-    PORT -.-> OTHER["其他 MCU"]
-
-    STM32 --> HW1["PWM / ADC / Encoder"]
-    ESP32 -.-> HW2["PWM / ADC / Encoder"]
-    OTHER -.-> HW3["PWM / ADC / Encoder"]
-```
-
-当前提供 STM32F405 平台实现，其他 MCU 可通过实现对应的
-MotorPort 接口进行适配。
-
-移植时主要完成以下工作：
-
-- 配置三相 PWM 输出及 ADC 同步触发。
-- 实现编码器角度读取及更新通知。
-- 实现相电流采样与零偏校准。
-- 配置电流环和速度环的周期调度。
-- 根据实际硬件修改 MotorPort 接口。
-- 根据需要适配或关闭 QDebug 调试功能。
-
-具体移植步骤将在后续硬件移植章节中详细说明。
-
-## ? 目录结构
+## 5 目录结构
 
 本项目采用 **核心算法 + 硬件移植层 + 案例工程** 的目录设计。
 
