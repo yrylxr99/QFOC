@@ -228,8 +228,8 @@ void Motor_Init(void)
 
     DeadtimeComp_Init();
 
-		DeadtimeComp_Enable(1);
-		DeadtimeComp_SetStrength(0.55f);
+    DeadtimeComp_Enable(1);
+    DeadtimeComp_SetStrength(0.55f);
 }
 
 /* ============================================================
@@ -856,8 +856,6 @@ void Motor_UpdateOpenLoopSVPWM(void)
             Motor_CalcVFVoltage(electrical_frequency);
     }
 
-
-
     /* ========================================================
      * 6. 生成旋转电压矢量
      * ======================================================== */
@@ -890,13 +888,13 @@ void Motor_UpdateOpenLoopSVPWM(void)
     /* ========================================================
      * 插入：死区补偿
      * ======================================================== */
-//    DeadtimeComp_Update(
-//        iu,
-//        iv,
-//        iw,
-//        &duty_u,
-//        &duty_v,
-//        &duty_w);
+    //    DeadtimeComp_Update(
+    //        iu,
+    //        iv,
+    //        iw,
+    //        &duty_u,
+    //        &duty_v,
+    //        &duty_w);
 
     /* 输出三相PWM */
     MotorPort_SetPWM(
@@ -919,8 +917,7 @@ void Motor_UpdateOpenLoopSVPWM(void)
         SpeedController_GetTargetRadS(),
         SpeedController_GetSpeedRadS(),
         SpeedController_GetDisplaySpeedRadS(),
-				
-				
+
         iu,
         iv,
         iw,
@@ -980,13 +977,6 @@ float Motor_GetRawMechanicalSpeed(void)
     return mechanical_speed_raw;
 }
 
-
-
-
-
-
-
-
 #include <math.h>
 #include "motor_port.h"
 
@@ -995,19 +985,19 @@ float Motor_GetRawMechanicalSpeed(void)
  * ============================================================ */
 
 /* 实际控制频率：20kHz */
-#define SPWM_UPDATE_FREQ     20000.0f
+#define SPWM_UPDATE_FREQ 20000.0f
 
 /* 固定目标电频率 Hz */
-#define SPWM_TARGET_FREQ     44.56338f
+#define SPWM_TARGET_FREQ 44.56338f
 
 /* 正弦占空比幅值 */
-#define SPWM_AMPLITUDE       0.25f
+#define SPWM_AMPLITUDE 0.25f
 
 /* 电频率加速步进 */
-#define SPWM_RAMP_STEP       0.0005f
+#define SPWM_RAMP_STEP 0.0005f
 
-#define SPWM_TWO_PI          6.28318530718f
-#define SPWM_PHASE_120       2.09439510239f
+#define SPWM_TWO_PI 6.28318530718f
+#define SPWM_PHASE_120 2.09439510239f
 
 /* ============================================================
  * 内部变量
@@ -1053,18 +1043,17 @@ void Motor_Update1(void)
 
     /* 生成三相正弦PWM */
     duty_u = 0.5f + SPWM_AMPLITUDE *
-                    sinf(spwm_angle);
+                        sinf(spwm_angle);
 
     duty_v = 0.5f + SPWM_AMPLITUDE *
-                    sinf(spwm_angle - SPWM_PHASE_120);
+                        sinf(spwm_angle - SPWM_PHASE_120);
 
     duty_w = 0.5f + SPWM_AMPLITUDE *
-                    sinf(spwm_angle + SPWM_PHASE_120);
+                        sinf(spwm_angle + SPWM_PHASE_120);
 
     /* 直接输出PWM */
     MotorPort_SetPWM(
         duty_u,
         duty_v,
-        duty_w
-    );
+        duty_w);
 }
