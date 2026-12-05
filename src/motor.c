@@ -21,22 +21,43 @@
 #include "qdebug.h"
 #include <stdint.h>
 #include <math.h>
+#include "deadtime_comp.h"
 
 /* ============================================================
- * 开环SVPWM测试配置
- *
- * PWM更新频率：20kHz
+ * V/F 开环控制参数
  * ============================================================ */
 
-#define MOTOR_OPENLOOP_MODULATION 0.08f
+/* 最大调制幅值 */
+#define MOTOR_OPENLOOP_MODULATION 0.25f
 
+/* V/F 基础斜率 */
+#define MOTOR_VF_GAIN 0.008f
+
+/* 原始基础电压补偿 */
+#define MOTOR_VF_BOOST 0.030f
+
+/* 低速最大电压补偿 */
+#define MOTOR_VF_LOW_BOOST 0.100f
+
+/* 额外补偿退出频率：电频率 Hz */
+#define MOTOR_VF_BOOST_END_FREQ 10.0f
+
+/* 最小调制幅值 */
+#define MOTOR_VF_MIN 0.005f
+
+/* 开环预定位电压，保持原来的幅值 */
+#define MOTOR_VF_ALIGN_VOLTAGE 0.030f
+
+/* 电角频率斜坡步进 */
 #define MOTOR_OPENLOOP_RAMP_STEP 0.00020f
 
+/* 最大电角频率 */
 #define MOTOR_OPENLOOP_MAX_ELEC_FREQ 200.0f
 
+/* PWM控制频率 */
 #define MOTOR_OPENLOOP_PWM_FREQ 20000.0f
 
-/* 开环启动预定位300ms */
+/* 预定位300ms */
 #define MOTOR_OPENLOOP_ALIGN_TICKS 6000U
 
 /* ============================================================
@@ -74,6 +95,24 @@ static volatile float electrical_angle = 0.0f;
 
 /* 对齐时记录的机械角度零点 */
 static volatile float electrical_zero = 0.0f;
+
+/* ============================================================
+ * 原始机械速度配置
+ * ============================================================ */
+#define MOTOR_FEEDBACK_FREQ 10000.0f
+#define MOTOR_FEEDBACK_DT 0.0001f
+
+/* 原始机械速度 rad/s */
+static volatile float mechanical_speed_raw = 0.0f;
+
+/* 上一次机械角度 */
+static float mechanical_angle_last = 0.0f;
+
+/* 测速初始化标志 */
+static uint8_t mechanical_speed_valid = 0U;
+
+/* 反馈周期计数 */
+static uint32_t feedback_ticks = 0U;
 
 /* ============================================================
  * 开环SVPWM内部状态
@@ -168,6 +207,11 @@ void Motor_Init(void)
 
     electrical_zero = 0.0f;
 
+    mechanical_speed_raw = 0.0f;
+    mechanical_angle_last = 0.0f;
+    mechanical_speed_valid = 0U;
+    feedback_ticks = 0U;
+
     /* 初始化FOC */
     FOC_Init();
 
@@ -181,6 +225,11 @@ void Motor_Init(void)
 
     /* 复位开环状态 */
     Motor_ResetOpenLoop();
+
+    DeadtimeComp_Init();
+
+		DeadtimeComp_Enable(1);
+		DeadtimeComp_SetStrength(0.55f);
 }
 
 /* ============================================================
@@ -386,39 +435,67 @@ uint8_t Motor_Align(void)
  *
  * ============================================================ */
 
+/* ============================================================
+ * 机械角度、电角度、原始机械速度更新
+ *
+ * 调用频率：10kHz
+ * ============================================================ */
+
 uint8_t Motor_UpdateFeedback(void)
 {
     float new_mechanical_angle;
+    float delta_angle;
 
-    /* ========================================================
-     * 1. 获取最新机械角度
-     * ======================================================== */
+    feedback_ticks++;
 
+    /* 获取最新机械角度 */
     if (!MotorPort_GetMechanicalAngleIfUpdated(
             &new_mechanical_angle))
     {
         return 0U;
     }
 
-    /* ========================================================
-     * 2. 保存机械角度
-     *
-     * 直接采用Port返回值
-     * 范围：0~2PI
-     * 单位：rad
-     * ======================================================== */
-
+    /* 更新机械角度 */
     mechanical_angle = Motor_WrapAngle(
         new_mechanical_angle);
 
-    feedback_valid = 1U;
+    /* ========================================================
+     * 原始机械速度计算
+     * ======================================================== */
+
+    if (mechanical_speed_valid)
+    {
+        delta_angle = mechanical_angle -
+                      mechanical_angle_last;
+
+        /* 跨圈处理 */
+        if (delta_angle > MOTOR_TWO_PI * 0.5f)
+        {
+            delta_angle -= MOTOR_TWO_PI;
+        }
+        else if (delta_angle < -MOTOR_TWO_PI * 0.5f)
+        {
+            delta_angle += MOTOR_TWO_PI;
+        }
+
+        /* 原始机械速度 rad/s */
+        mechanical_speed_raw =
+            delta_angle * MOTOR_FEEDBACK_FREQ /
+            (float)feedback_ticks;
+    }
+    else
+    {
+        mechanical_speed_raw = 0.0f;
+
+        mechanical_speed_valid = 1U;
+    }
+
+    mechanical_angle_last = mechanical_angle;
+
+    feedback_ticks = 0U;
 
     /* ========================================================
-     * 3. 计算校准后的电角度
-     *
-     * theta_e = (theta_m - theta_zero) * pole_pairs
-     *
-     * MOTOR_PHASE_DIRECTION用于匹配电机相序
+     * 电角度计算
      * ======================================================== */
 
     if (motor_aligned)
@@ -428,6 +505,8 @@ uint8_t Motor_UpdateFeedback(void)
             (mechanical_angle - electrical_zero) *
             (float)MOTOR_POLE_PAIRS);
     }
+
+    feedback_valid = 1U;
 
     return 1U;
 }
@@ -463,6 +542,10 @@ void Motor_Update(void)
     float duty_v;
     float duty_w;
 
+    float i_alpha;
+    float i_beta;
+    float i_mag;
+
     const FOC_State_t *foc;
 
     /* 电机未运行或未完成对齐 */
@@ -495,13 +578,61 @@ void Motor_Update(void)
         &duty_v,
         &duty_w);
 
+    //		/* 死区补偿 */
+    //		DeadtimeComp_Update(
+    //				iu,
+    //				iv,
+    //				iw,
+    //				&duty_u,
+    //				&duty_v,
+    //				&duty_w
+    //		);
+
     /* 输出三相PWM */
     MotorPort_SetPWM(
         duty_u,
         duty_v,
         duty_w);
 
-    /* 保存6通道调试数据 */
+    /* ========================================================
+     * 电流矢量调试
+     * ======================================================== */
+
+    i_alpha = foc->i_ab.alpha;
+    i_beta = foc->i_ab.beta;
+
+    i_mag = sqrtf(
+        i_alpha * i_alpha +
+        i_beta * i_beta);
+
+    //    qdebug_update1(
+    //        iu,
+    //        iv,
+    //        iw,
+    //        i_alpha,
+    //        i_beta,
+    //        i_mag
+    //    );
+
+    //		    qdebug_update1(
+    //        SpeedController_GetRawSpeedRadS(),
+    //        SpeedController_GetSpeedRadS(),
+    //        iw,
+    //        i_alpha,
+    //        i_beta,
+    //        i_mag
+    //    );
+
+    //    qdebug_update1(
+    //        SpeedController_GetRawSpeedRadS(),
+    //        SpeedController_GetSpeedRadS(),
+    //        iw,
+    //        Motor_GetRawMechanicalSpeed(),
+    //				Motor_GetMechanicalAngle(),
+    //				Motor_GetElectricalAngle()
+    //    );
+    //
+
     qdebug_update1(
         iu,
         iv,
@@ -512,13 +643,22 @@ void Motor_Update(void)
 
     qdebug_update2(
         SpeedController_GetTargetRadS(),
-        SpeedController_GetRawSpeedRadS(),
+        SpeedController_GetSpeedRadS(),
         foc->id_ref,
         foc->iq_ref,
         foc->i_dq.d,
         foc->i_dq.q,
         Motor_GetMechanicalAngle(),
-        foc->v_dq.q);
+        SpeedController_GetDisplaySpeedRadS());
+
+    //			qdebug_update1(
+    //			foc->id_ref,
+    //			foc->i_dq.d,
+    //			foc->iq_ref,
+    //			foc->i_dq.q,
+    //			i_mag,
+    //			Motor_GetMechanicalAngle()
+    //			);
 }
 
 /* ============================================================
@@ -542,6 +682,54 @@ static void Motor_UpdatePhaseStep(void)
                             MOTOR_OPENLOOP_PWM_FREQ);
 }
 
+/**
+ * @brief 计算V/F调制幅值，包含低频电压补偿
+ *
+ * @param frequency 电角频率 Hz
+ * @return SVPWM调制幅值
+ */
+static float Motor_CalcVFVoltage(float frequency)
+{
+    float voltage;
+    float boost;
+    float ratio;
+
+    frequency = fabsf(frequency);
+
+    /* 低频电压补偿 */
+    if (frequency < MOTOR_VF_BOOST_END_FREQ)
+    {
+        ratio = 1.0f -
+                frequency / MOTOR_VF_BOOST_END_FREQ;
+
+        boost = MOTOR_VF_BOOST +
+                (MOTOR_VF_LOW_BOOST -
+                 MOTOR_VF_BOOST) *
+                    ratio;
+    }
+    else
+    {
+        boost = MOTOR_VF_BOOST;
+    }
+
+    /* 基础V/F + 低频电压补偿 */
+    voltage = MOTOR_VF_GAIN * frequency + boost;
+
+    /* 最小限幅 */
+    if (voltage < MOTOR_VF_MIN)
+    {
+        voltage = MOTOR_VF_MIN;
+    }
+
+    /* 最大限幅 */
+    if (voltage > MOTOR_OPENLOOP_MODULATION)
+    {
+        voltage = MOTOR_OPENLOOP_MODULATION;
+    }
+
+    return voltage;
+}
+
 void Motor_UpdateOpenLoopSVPWM(void)
 {
     float theta;
@@ -560,6 +748,11 @@ void Motor_UpdateOpenLoopSVPWM(void)
     float iu;
     float iv;
     float iw;
+
+    float vf_voltage;
+    float modulation_amplitude;
+
+    const FOC_State_t *foc;
 
     if (!motor_running)
     {
@@ -650,15 +843,31 @@ void Motor_UpdateOpenLoopSVPWM(void)
     }
 
     /* ========================================================
-     * 5. 生成旋转电压矢量
+     * 5. V/F低频电压补偿
      * ======================================================== */
 
-    Valpha = MOTOR_OPENLOOP_MODULATION * cosf(theta);
+    if (motor_align_count < MOTOR_OPENLOOP_ALIGN_TICKS)
+    {
+        modulation_amplitude = MOTOR_VF_ALIGN_VOLTAGE;
+    }
+    else
+    {
+        modulation_amplitude =
+            Motor_CalcVFVoltage(electrical_frequency);
+    }
 
-    Vbeta = MOTOR_OPENLOOP_MODULATION * sinf(theta);
+
 
     /* ========================================================
-     * 6. SVPWM
+     * 6. 生成旋转电压矢量
+     * ======================================================== */
+
+    Valpha = modulation_amplitude * cosf(theta);
+
+    Vbeta = modulation_amplitude * sinf(theta);
+
+    /* ========================================================
+     * 7. SVPWM
      * ======================================================== */
 
     SVPWM_Calc(
@@ -668,20 +877,32 @@ void Motor_UpdateOpenLoopSVPWM(void)
         &duty_v,
         &duty_w);
 
+    /* ========================================================
+     *  电流波形调试
+     * ======================================================== */
+
+    /* 获取三相电流（既用于死区补偿，也用于调试） */
+    MotorPort_GetCurrents(
+        &iu,
+        &iv,
+        &iw);
+
+    /* ========================================================
+     * 插入：死区补偿
+     * ======================================================== */
+//    DeadtimeComp_Update(
+//        iu,
+//        iv,
+//        iw,
+//        &duty_u,
+//        &duty_v,
+//        &duty_w);
+
     /* 输出三相PWM */
     MotorPort_SetPWM(
         duty_u,
         duty_v,
         duty_w);
-
-    /* ========================================================
-     * 7. 电流波形调试
-     * ======================================================== */
-
-    MotorPort_GetCurrents(
-        &iu,
-        &iv,
-        &iw);
 
     qdebug_update1(
         iu,
@@ -690,6 +911,22 @@ void Motor_UpdateOpenLoopSVPWM(void)
         duty_u,
         duty_v,
         duty_w);
+
+    /* 获取FOC状态 */
+    foc = FOC_GetState();
+
+    qdebug_update2(
+        SpeedController_GetTargetRadS(),
+        SpeedController_GetSpeedRadS(),
+        SpeedController_GetDisplaySpeedRadS(),
+				
+				
+        iu,
+        iv,
+        iw,
+
+        Motor_GetMechanicalAngle(),
+        Motor_GetElectricalAngle());
 }
 
 /* ============================================================
@@ -732,4 +969,102 @@ float Motor_GetElectricalAngle(void)
 uint8_t Motor_IsRunning(void)
 {
     return motor_running;
+}
+
+/**
+ * @brief 获取原始机械速度
+ * @return rad/s
+ */
+float Motor_GetRawMechanicalSpeed(void)
+{
+    return mechanical_speed_raw;
+}
+
+
+
+
+
+
+
+
+#include <math.h>
+#include "motor_port.h"
+
+/* ============================================================
+ * 最简开环 SPWM 测试
+ * ============================================================ */
+
+/* 实际控制频率：20kHz */
+#define SPWM_UPDATE_FREQ     20000.0f
+
+/* 固定目标电频率 Hz */
+#define SPWM_TARGET_FREQ     44.56338f
+
+/* 正弦占空比幅值 */
+#define SPWM_AMPLITUDE       0.25f
+
+/* 电频率加速步进 */
+#define SPWM_RAMP_STEP       0.0005f
+
+#define SPWM_TWO_PI          6.28318530718f
+#define SPWM_PHASE_120       2.09439510239f
+
+/* ============================================================
+ * 内部变量
+ * ============================================================ */
+
+static float spwm_angle = 0.0f;
+static float spwm_frequency = 0.0f;
+
+/* ============================================================
+ * 开环 SPWM
+ *
+ * 调用频率：20kHz
+ * 调用位置：ADC DMA完成中断
+ * ============================================================ */
+
+void Motor_Update1(void)
+{
+    float duty_u;
+    float duty_v;
+    float duty_w;
+
+    /* 电频率缓慢提升，避免直接启动失步 */
+    if (spwm_frequency < SPWM_TARGET_FREQ)
+    {
+        spwm_frequency += SPWM_RAMP_STEP;
+
+        if (spwm_frequency > SPWM_TARGET_FREQ)
+        {
+            spwm_frequency = SPWM_TARGET_FREQ;
+        }
+    }
+
+    /* 电角度累加 */
+    spwm_angle += SPWM_TWO_PI *
+                  spwm_frequency /
+                  SPWM_UPDATE_FREQ;
+
+    /* 角度限制在0~2PI */
+    if (spwm_angle >= SPWM_TWO_PI)
+    {
+        spwm_angle -= SPWM_TWO_PI;
+    }
+
+    /* 生成三相正弦PWM */
+    duty_u = 0.5f + SPWM_AMPLITUDE *
+                    sinf(spwm_angle);
+
+    duty_v = 0.5f + SPWM_AMPLITUDE *
+                    sinf(spwm_angle - SPWM_PHASE_120);
+
+    duty_w = 0.5f + SPWM_AMPLITUDE *
+                    sinf(spwm_angle + SPWM_PHASE_120);
+
+    /* 直接输出PWM */
+    MotorPort_SetPWM(
+        duty_u,
+        duty_v,
+        duty_w
+    );
 }
